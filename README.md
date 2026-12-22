@@ -31,7 +31,7 @@ This action runs the same steps as `dce context build --publish` on a laptop:
 
 The `@v1` ref selects the version of this repo, not the `dce` release. The `version` input selects the `dce` release. Pin it to `dce-vX.Y.Z` for builds that you can repeat.
 
-The `dce` releases have tags `dce-vX.Y.Z`. They are never the GitHub "Latest" release of the repo. So `latest` is the highest stable `dce-v` release, and the action never reads the GitHub "Latest" release.
+The `dce` releases have tags `dce-vX.Y.Z`. `latest` is the highest stable `dce-v` release. The action does not read the GitHub "Latest" release.
 
 | Input | Default | Description |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ The `dce` releases have tags `dce-vX.Y.Z`. They are never the GitHub "Latest" re
 
 Outputs: `version`, `artifact`, `diff_file`.
 
-The releases come from [Big-Time-Data/homebrew-tools](https://github.com/Big-Time-Data/homebrew-tools/releases).
+The releases come from [data-context-engine/homebrew-tap](https://github.com/data-context-engine/homebrew-tap/releases).
 
 ## Versions
 

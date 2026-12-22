@@ -17,7 +17,7 @@ from pathlib import Path
 from .installer import ReleaseInstaller
 from .runtime import ActionError, Runtime
 
-RELEASE_REPO = "Big-Time-Data/homebrew-tools"
+RELEASE_REPO = "data-context-engine/homebrew-tap"
 TAG_PREFIX = "dce-v"
 DEFAULT_CONFIGS = ("dce.yaml", "dce/dce.yaml")  # the search order of dce
 SUMMARY_LIMIT = 900 * 1024  # GitHub rejects a step summary over 1024 KB and cancels the step
