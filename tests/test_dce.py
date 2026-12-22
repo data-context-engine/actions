@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import io
+import json
 import os
 import tarfile
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dce_actions.dce import Dce, conn_file, diff_summary, needs_uv, resolve_config, run
+from dce_actions.dce import Dce, conn_file, diff_summary, install, needs_uv, resolve_config, run, setup
 from dce_actions.installer import ReleaseInstaller
 from dce_actions.runtime import ActionError, Runtime
 
@@ -189,6 +190,184 @@ class RunTest(unittest.TestCase):
             "--config dce/dce.yaml context build --yes",
             "--config dce/dce.yaml context diff --format md current .dce/builds/b1",
         ])
+
+
+TOKEN = "test-token-value"
+REPLY = {"can_build": True, "git_sha": "abc123", "files": [{"name": "manifest.json", "bytes": 2}]}
+
+
+class SendTest(unittest.TestCase):
+    """setup and run in send mode call a fake dce that logs its args, DCE_SERVER and DCE_CONN."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "target").mkdir()
+        for name in ("manifest.json", "catalog.json"):
+            (self.root / "target" / name).write_text("{}")
+        self.log = self.root / "log"
+        self.exe = self.root / "fake-dce"
+        self.fake()
+
+    def fake(self, reply=REPLY, put="", watch=""):
+        """put and watch are shell lines that run before the normal reply."""
+        self.exe.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = version ]; then echo "dce 0.3.0"; exit 0; fi\n'
+            f'echo "$* | $DCE_SERVER | ${{DCE_CONN-unset}}" >> {self.log}\n'
+            'case "$*" in\n'
+            f"*'dbt put'*) {put}\n echo '{json.dumps(reply)}' ;;\n"
+            """*'context build'*) echo '{"id": "job-1"}' ;;\n"""
+            f"*'job watch'*) {watch}\n echo 'build job job-1 succeeded' ;;\n"
+            "esac\n"
+        )
+        self.exe.chmod(0o755)
+
+    def action(self, env=None, **inputs):
+        """Run setup, then run, as action.yml does. Return (exit code, output)."""
+        environ = {
+            "PATH": os.environ["PATH"],
+            "RUNNER_TEMP": str(self.root),
+            "GITHUB_OUTPUT": str(self.root / "output"),
+            "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
+            "GITHUB_EVENT_NAME": "push",
+            "DCE_TOKEN": TOKEN,
+            "DCE_CONN": "type: postgres",
+            "INPUT_MODE": "send",
+            "INPUT_WORKSPACE": "acme/main",
+            "INPUT_BIN": str(self.exe),
+        }
+        environ.update({"INPUT_" + k.upper(): v for k, v in inputs.items()})
+        environ.update(env or {})
+        out, code = io.StringIO(), 0
+        with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(Path, "cwd", return_value=self.root):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                try:
+                    Runtime().run(setup)
+                    os.environ["INPUT_BIN"] = str(self.root / "dce-bin/dce")
+                    Runtime().run(run)
+                except SystemExit as exc:
+                    code = exc.code
+        return code, out.getvalue()
+
+    def read(self, name):
+        path = self.root / name
+        return path.read_text() if path.is_file() else ""
+
+    def calls(self):
+        return self.read("log").splitlines()
+
+    def test_send_and_build(self):
+        code, out = self.action(server="http://localhost:8080/")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.calls(),
+            [
+                f"{args} -w acme/main | http://localhost:8080 | unset"
+                for args in (
+                    "workspace dbt put --dir target --json",
+                    "context build --publish --detach --json",
+                    "job watch job-1",
+                )
+            ],
+        )
+        url = "http://localhost:8080/acme/w/main/context?tab=builds&job=job-1"
+        self.assertIn("\njob-1\n", self.read("output"))
+        self.assertIn(f"\n{url}\n", self.read("output"))
+        for part in ("`acme/main`", "`abc123`", "`manifest.json` (2 bytes)", url):
+            self.assertIn(part, self.read("summary"))
+        self.assertNotIn("::warning::", out)
+
+    def test_not_ready(self):
+        self.fake(reply={**REPLY, "can_build": False})
+        code, out = self.action(publish="false", eval_tags="smoke")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.calls()), 1)
+        url = "https://app.datacontextengine.com/acme/w/main/setup"
+        self.assertIn(f"::notice::DCE has the files. The first build starts when the setup is ready: {url}", out)
+        self.assertIn(url, self.read("summary"))
+        self.assertNotIn("build_url", self.read("output"))
+        for name in ("publish", "eval_tags"):
+            self.assertIn(f"::warning::input '{name}' has no effect in send mode", out)
+
+    def test_failed_build(self):
+        self.fake(watch="echo 'dce: build job job-1 failed: boom' >&2; exit 1")
+        code, out = self.action()
+        self.assertEqual(code, 1)
+        self.assertIn("::error::dce job watch failed: build job job-1 failed: boom", out)
+        self.assertNotIn("Check that the CI token", out)
+        self.assertIn("job=job-1", self.read("summary"))
+
+    def test_errors(self):
+        cases = [
+            ({"env": {"DCE_TOKEN": ""}}, "DCE_TOKEN is empty"),
+            ({"workspace": "main"}, "must be <org>/<workspace>"),
+            ({"workspace": "acme/main; id"}, "must be <org>/<workspace>"),
+            ({"server": "http://dce.example.com"}, "must be an https URL"),
+            ({"server": "http://localhost@dce.example.com"}, "must be an https URL"),
+            ({"target_dir": "none"}, "none/manifest.json not found"),
+            ({"env": {"GITHUB_EVENT_NAME": "pull_request"}}, "mode: send runs after a merge"),
+            ({"env": {"GITHUB_EVENT_NAME": "pull_request_target"}}, "mode: send runs after a merge"),
+            ({"mode": "sent"}, "must be publish or send"),
+        ]
+        for inputs, want in cases:
+            with self.subTest(want=want, inputs=inputs):
+                code, out = self.action(**inputs)
+                self.assertEqual(code, 1)
+                self.assertIn(want, out)
+                self.assertEqual(self.calls(), [])
+
+    def test_rejected_token(self):
+        echo = 'echo "log $DCE_TOKEN" >&2; '
+        for message in ("unauthorized: bad token $DCE_TOKEN", "forbidden: no", "not_found: no", "workspace acme/main not found"):
+            body = '{\\"error\\":{\\"message\\":\\"' + message + '\\"}}'
+            for step, script in (
+                ("put", {"put": echo + f'echo "{body}" >&2; exit 1'}),
+                ("watch", {"watch": echo + f'echo "dce: {message}" >&2; exit 1'}),
+            ):
+                with self.subTest(step=step, message=message):
+                    self.fake(**script)
+                    code, out = self.action()
+                    self.assertEqual(code, 1)
+                    self.assertIn(message.split(":")[0], out)
+                    self.assertIn("Check that the CI token is for acme/main and is not expired or revoked.", out)
+                    for text in (out, self.read("summary"), self.read("output")):
+                        self.assertNotIn(TOKEN, text)
+
+    def test_token_in_reply(self):
+        self.fake(reply={**REPLY, "git_sha": TOKEN})
+        code, out = self.action()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(TOKEN, out + self.read("summary"))
+
+    def test_no_catalog(self):
+        (self.root / "target/catalog.json").unlink()
+        code, out = self.action()
+        self.assertEqual(code, 0, out)
+        self.assertIn("::warning::target/catalog.json not found", out)
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_min_version(self):
+        def installed(version):
+            env = {"RUNNER_TEMP": str(self.root), "INPUT_MODE": "send", "INPUT_VERSION": version}
+            with mock.patch.object(ReleaseInstaller, "install", return_value=self.exe) as download:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install(Runtime(env))
+            return download.called
+
+        with self.assertRaisesRegex(ActionError, "mode: send needs dce-v0.3.0 or later"):
+            installed("0.2.0")
+        self.assertTrue(installed("0.3.0"))
+        # A bin input has no version check.
+        code, out = self.action(version="0.2.0")
+        self.assertEqual(code, 0, out)
+
+
+class SetupTest(unittest.TestCase):
+    def test_publish_needs_conn(self):
+        with self.assertRaisesRegex(ActionError, "DCE_CONN"):
+            setup(Runtime({}))
 
 
 class DiffSummaryTest(unittest.TestCase):

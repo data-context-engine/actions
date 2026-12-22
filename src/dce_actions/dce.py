@@ -1,10 +1,11 @@
-"""dce: install dce, then build, diff, publish, validate and eval the context.
+"""dce: install dce, then build and publish the context, or send the dbt files to a DCE server.
 
 Subcommands: install (the release only), setup (install, conn file, config), run (the dce steps).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -13,14 +14,22 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .installer import ReleaseInstaller
 from .runtime import ActionError, Runtime
+from .version import Version
 
 RELEASE_REPO = "data-context-engine/homebrew-tap"
 TAG_PREFIX = "dce-v"
 DEFAULT_CONFIGS = ("dce.yaml", "dce/dce.yaml")  # the search order of dce
 SUMMARY_LIMIT = 900 * 1024  # GitHub rejects a step summary over 1024 KB and cancels the step
+MODES = ("publish", "send")
+MIN_SEND = "0.3.0"  # the first dce release with the server commands
+DEFAULT_SERVER = "https://app.datacontextengine.com"
+SLUG = r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?"  # the slug rule of the server
+WORKSPACE_RE = re.compile(f"{SLUG}/{SLUG}")
+REJECTED_RE = re.compile(r"^(?:(?:unauthorized|forbidden|not_found|http_40[134]):|workspace \S+ not found)")
 
 
 def diff_summary(diff: str, limit: int = SUMMARY_LIMIT) -> str:
@@ -88,6 +97,132 @@ class Dce:
         return out.stdout
 
 
+@dataclass
+class Sender:
+    """The dce commands of send mode. No text of dce leaves it with the token."""
+
+    bin: str
+    server: str
+    workspace: str
+
+    def put(self, target_dir: str) -> dict:
+        return self._call("workspace", "dbt", "put", "--dir", target_dir)
+
+    def start(self) -> str:
+        """Start a build with a publish and return the job id."""
+        return str(self._call("context", "build", "--publish", "--detach")["id"])
+
+    def watch(self, job_id: str) -> None:
+        """Stream the output until the job ends."""
+        error = ""
+        with subprocess.Popen(
+            self._args("job", "watch", job_id),
+            env=self._env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        ) as proc:
+            for line in proc.stdout:
+                line = self._redact(line)
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                if line.startswith("dce: "):
+                    error = line[len("dce: ") :].strip()
+        if proc.returncode != 0:
+            raise self._error("dce job watch", error)
+
+    def _call(self, *args: str) -> dict:
+        """Run a command with --json and return its reply."""
+        name = " ".join(["dce", *args[: 3 if args[0] == "workspace" else 2]])
+        out = subprocess.run(
+            self._args(*args, "--json"), env=self._env(), capture_output=True, encoding="utf-8", errors="replace"
+        )
+        stderr = self._redact(out.stderr)
+        sys.stderr.write(stderr)
+        sys.stderr.flush()
+        if out.returncode != 0:
+            raise self._error(name, self._message(stderr))
+        try:
+            return json.loads(self._redact(out.stdout))
+        except ValueError:
+            raise ActionError(f"{name} printed no JSON") from None
+
+    def _args(self, *args: str) -> list[str]:
+        return [self.bin, *args, "-w", self.workspace]
+
+    def _env(self) -> dict[str, str]:
+        env = {**os.environ, "DCE_SERVER": self.server}
+        env.pop("DCE_CONN", None)
+        return env
+
+    def _redact(self, text: str) -> str:
+        token = os.environ.get("DCE_TOKEN", "").strip()
+        return text.replace(token, "***") if token else text
+
+    def _error(self, command: str, text: str) -> ActionError:
+        message = f"{command} failed: {text}" if text else f"{command} failed"
+        if REJECTED_RE.match(text):
+            message += f"\nCheck that the CI token is for {self.workspace} and is not expired or revoked."
+        return ActionError(message)
+
+    @staticmethod
+    def _message(stderr: str) -> str:
+        """The message of the JSON error of dce, else the end of stderr."""
+        for line in reversed(stderr.splitlines()):
+            try:
+                return str(json.loads(line)["error"]["message"])
+            except (ValueError, KeyError, TypeError):
+                pass
+        return stderr.strip()[-500:]
+
+
+def mode(rt: Runtime) -> str:
+    value = rt.input("mode", "publish")
+    if value not in MODES:
+        raise ActionError(f"input 'mode' must be publish or send, got '{value}'")
+    return value
+
+
+def server_url(rt: Runtime) -> str:
+    """Return the server input. http is for localhost only."""
+    url = rt.input("server", DEFAULT_SERVER).rstrip("/")
+    try:
+        parts = urlsplit(url)
+        local = parts.hostname in ("localhost", "127.0.0.1", "::1")
+        secure = parts.scheme == "https" or (parts.scheme == "http" and local)
+        valid = secure and bool(parts.hostname) and "@" not in parts.netloc and not any(c.isspace() for c in url)
+    except ValueError:
+        valid = False
+    if not valid:
+        # No value in the text: a URL can hold a password.
+        raise ActionError("input 'server' must be an https URL; http works for localhost only")
+    return url
+
+
+def check_send(rt: Runtime, cwd: Path) -> None:
+    if not rt.env.get("DCE_TOKEN", "").strip():
+        raise ActionError("DCE_TOKEN is empty. Add it as a repo secret and pass it in env. A workflow from a fork gets no secrets.")
+    if not WORKSPACE_RE.fullmatch(rt.input("workspace")):
+        raise ActionError("input 'workspace' must be <org>/<workspace>, for example acme/main")
+    server_url(rt)
+    if rt.env.get("GITHUB_EVENT_NAME") in ("pull_request", "pull_request_target"):
+        raise ActionError("mode: send runs after a merge. Files of a pull request must not replace the production files.")
+    target = rt.input("target_dir", "target")
+    if not (cwd / target / "manifest.json").is_file():
+        raise ActionError(f'{target}/manifest.json not found. Run "dbt docs generate" before this step, or set target_dir.')
+    if not (cwd / target / "catalog.json").is_file():
+        rt.warning(
+            f"{target}/catalog.json not found. DCE then has no column order and no column types from dbt. "
+            'Run "dbt docs generate" to write it.'
+        )
+    if not rt.bool_input("publish", default=True):
+        rt.warning("input 'publish' has no effect in send mode")
+    if rt.input("eval_tags"):
+        rt.warning("input 'eval_tags' has no effect in send mode")
+
+
 def resolve_config(config: str, cwd: Path) -> str:
     if config:
         return config
@@ -114,6 +249,8 @@ def install(rt: Runtime) -> Path:
     else:
         installer = ReleaseInstaller(RELEASE_REPO, "dce", token=rt.input("github_token"))
         tag = installer.resolve_prefixed(rt.input("version", "latest"), TAG_PREFIX)
+        if mode(rt) == "send" and Version.parse(tag).key < Version.parse(MIN_SEND).key:
+            raise ActionError(f"mode: send needs {TAG_PREFIX}{MIN_SEND} or later")
         target = installer.install(tag, dest)
     out = subprocess.run([str(target), "version"], capture_output=True, text=True).stdout.strip()
     version = out.splitlines()[0] if out else ""
@@ -142,6 +279,12 @@ def conn_file(conn: str, tmp: Path) -> str:
 
 
 def setup(rt: Runtime) -> None:
+    if mode(rt) == "send":
+        check_send(rt, Path.cwd())
+        install(rt)
+        rt.set_output("need_uv", "false")
+        return
+
     conn = rt.input("conn") or rt.env.get("DCE_CONN", "").strip()
     if not conn:
         raise ActionError("set input 'conn' or env DCE_CONN to the conn file content (or a path to it)")
@@ -157,7 +300,39 @@ def setup(rt: Runtime) -> None:
     rt.set_output("need_uv", str(needs_uv(cwd / config, rt.list_input("source")) if config else False).lower())
 
 
+def send(rt: Runtime) -> None:
+    """Send the dbt files, then start a build and follow it when the workspace is ready."""
+    workspace = rt.input("workspace", required=True)
+    sender = Sender(bin=rt.input("bin", required=True), server=server_url(rt), workspace=workspace)
+    org, slug = workspace.split("/")
+    home = f"{sender.server}/{org}/w/{slug}"
+
+    with group("dce workspace dbt put"):
+        sent = sender.put(rt.input("target_dir", "target"))
+    files = ", ".join(f"`{f['name']}` ({f['bytes']} bytes)" for f in sent["files"])
+    summary = f"## dce send\n\n- Workspace: `{workspace}`\n- Commit: `{sent['git_sha'] or '(none)'}`\n- Files: {files}\n"
+    if not sent["can_build"]:
+        url = f"{home}/setup"
+        rt.notice(f"DCE has the files. The first build starts when the setup is ready: {url}")
+        rt.summary(f"{summary}- Setup: {url}")
+        return
+
+    with group("dce context build"):
+        job_id = sender.start()
+    url = f"{home}/context?tab=builds&job={job_id}"
+    # Before the watch, so that a failed build has the link too.
+    rt.set_output("job_id", job_id)
+    rt.set_output("build_url", url)
+    rt.summary(f"{summary}- Build: [{job_id}]({url})")
+    with group("dce job watch"):
+        sender.watch(job_id)
+
+
 def run(rt: Runtime) -> None:
+    if mode(rt) == "send":
+        send(rt)
+        return
+
     dce = Dce(bin=rt.input("bin", required=True), config=rt.input("config"), conn=rt.input("conn", required=True))
 
     with group("dce context build"):
