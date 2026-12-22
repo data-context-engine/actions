@@ -4,7 +4,9 @@ GitHub Actions for DCE (Data Context Engine).
 
 ## dce
 
-This action runs the same steps as `dce context build --publish` on a laptop:
+The action has two modes. The default mode `publish` builds on the CI machine. The mode `send` [sends the dbt files to a DCE server](#send-dbt-files-to-a-dce-server).
+
+In `publish` mode, this action runs the same steps as `dce context build --publish` on a laptop:
 
 1. Install the `dce` release and check its checksum.
 2. Write the `DCE_CONN` secret to a file (mode 0600).
@@ -35,6 +37,7 @@ The `dce` releases have tags `dce-vX.Y.Z`. `latest` is the highest stable `dce-v
 
 | Input | Default | Description |
 | --- | --- | --- |
+| `mode` | `publish` | `publish` or `send`. See below. |
 | `source` | all enabled | Comma-separated source names. |
 | `config` | `./dce.yaml`, else `./dce/dce.yaml` | Path to `dce.yaml`, from `working_directory`. |
 | `working_directory` | `.` | Folder to run `dce` in. |
@@ -49,6 +52,81 @@ The `dce` releases have tags `dce-vX.Y.Z`. `latest` is the highest stable `dce-v
 Outputs: `version`, `artifact`, `diff_file`.
 
 The releases come from [data-context-engine/homebrew-tap](https://github.com/data-context-engine/homebrew-tap/releases).
+
+## Send dbt files to a DCE server
+
+With `mode: send`, the action sends the dbt files to one workspace of a DCE server. The server builds and publishes the context. The action follows the build to its end, and the step summary has a link to it. This mode needs no `DCE_CONN`.
+
+This mode needs `dce-v0.3.0` or later and actions `v1.1.0` or later. Do not use it before the two releases are out.
+
+```yaml
+on:
+  push:
+    branches: [main] # the default branch of your repo
+concurrency:
+  group: dce
+  cancel-in-progress: false
+jobs:
+  dce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # Use the adapter of your warehouse.
+      - run: pip install "dbt-core==<version>" "dbt-snowflake==<version>"
+      # Add the env vars that your profiles.yml reads.
+      - run: dbt docs generate --target prod
+      - uses: data-context-engine/actions/dce@v1
+        with:
+          mode: send
+          workspace: acme/main # <org>/<workspace>
+        env:
+          DCE_TOKEN: ${{ secrets.DCE_TOKEN }}
+```
+
+- A new runner has no `profiles.yml`. Put it in the repo, or write it in the workflow.
+- Set `concurrency` as above. The last upload wins. With `cancel-in-progress: false`, a send that runs ends first, and then the newest one in the queue runs. The action cannot set this for you.
+- Run it only after a merge. The action fails on a `pull_request` or `pull_request_target` event.
+- Until the setup of the workspace is ready, the action sends the files and stops with success. It starts no build.
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `mode` | `publish` | Set it to `send`. |
+| `workspace` | | `<org>/<workspace>`. Required. |
+| `server` | `https://app.datacontextengine.com` | URL of the DCE server. It must use https, except for localhost. |
+| `target_dir` | `target` | dbt target folder with `manifest.json`, from `working_directory`. |
+
+The token comes only from the env `DCE_TOKEN`. There is no input for it.
+
+The inputs `working_directory`, `version`, `github_token` and `bin` work as in `publish` mode. The inputs `publish` and `eval_tags` have no effect, and the action shows a warning.
+
+Outputs: `version`, `job_id`, `build_url`. `job_id` and `build_url` are empty when no build starts.
+
+### dbt files
+
+Use `dbt docs generate`. The other commands give a weaker context:
+
+| Command | Lost |
+| --- | --- |
+| `dbt docs generate` | nothing |
+| `dbt compile` | Column order and types from dbt. DCE reads the columns from the warehouse. |
+| `dbt parse` | The same, and compiled SQL. DCE then has no column lineage for the models. |
+
+The action sends `manifest.json`, `catalog.json` and `sources.json`. It warns when `catalog.json` is not there.
+
+### Errors
+
+| Error | Cause and fix |
+| --- | --- |
+| `DCE_TOKEN is empty` | Add the token as a repo secret and pass it in `env`. A workflow from a fork gets no secrets. |
+| `input 'workspace' must be <org>/<workspace>` | Use the two slugs, for example `acme/main`. |
+| `input 'server' must be an https URL` | Use `https`. `http` works for localhost only. |
+| `target/manifest.json not found` | Run `dbt docs generate` before this step, or set `target_dir`. |
+| `mode: send runs after a merge` | Files of a pull request must not replace the production files. |
+| `mode: send needs dce-v0.3.0 or later` | Set a newer `version`. |
+| `Check that the CI token is for <workspace>` | The server rejects the token or does not find the workspace. The token can be expired or revoked. |
 
 ## Versions
 
