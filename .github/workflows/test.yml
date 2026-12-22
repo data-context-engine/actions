@@ -1,0 +1,122 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    # Python 3.9 has no build for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -W error::ResourceWarning -m unittest discover -s tests -t . -v
+        env:
+          PYTHONPATH: src
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.7 -color
+
+  # dce against Postgres, with the starter tree of dce setup init and one
+  # table for the catalog source. DCE_CONN holds the file content, as a
+  # secret does.
+  dce:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [latest, v0]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dce
+          POSTGRES_PASSWORD: dce
+          POSTGRES_DB: shop
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dce -d shop"
+          --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      PGHOST: localhost
+      PGUSER: dce
+      PGPASSWORD: dce
+      PGDATABASE: shop
+      # Only the action steps get it as DCE_CONN: dce setup init reads DCE_CONN as a path.
+      TEST_CONN: |
+        type: postgres
+        host: localhost
+        port: 5432
+        user: dce
+        password: dce
+        database: shop
+        sslmode: disable
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install dce for init
+        env:
+          PYTHONPATH: src
+          INPUT_VERSION: ${{ matrix.version }}
+          INPUT_GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m dce_actions.dce install
+      - name: Make the starter tree and the context schema
+        run: |
+          set -euo pipefail
+          mkdir shop && cd shop && git init -q
+          dce setup init --yes --no-ci --warehouse postgres --schema dce --org "Test Shop"
+          perl -0pi -e 's/# scope:\n#   include: \["ANALYTICS\.MARTS\.\*"\]\n#   exclude: \["\*\.\*\.tmp_\*"\]/scope:\n  include: ["shop.shop.*"]/; s/  # catalog:\n  #   profile: false/  catalog:\n    profile: false/' dce/dce.yaml
+          grep -q '^scope:' dce/dce.yaml
+          grep -q '^  catalog:' dce/dce.yaml
+          psql -v ON_ERROR_STOP=1 -qc "CREATE SCHEMA shop; CREATE TABLE shop.orders (id int PRIMARY KEY, amount numeric); INSERT INTO shop.orders VALUES (1, 10);"
+          for f in 01-schema.sql 03-log-procedure.sql; do
+            psql -v ON_ERROR_STOP=1 -q -f "dce/sql/$f"
+          done
+      - name: Preview (no publish)
+        id: preview
+        uses: ./dce
+        with:
+          version: ${{ matrix.version }}
+          working_directory: shop
+          source: curated, catalog
+          publish: false
+        env:
+          DCE_CONN: ${{ env.TEST_CONN }}
+      - name: Check that preview did not publish
+        run: test "$(psql -tAc 'SELECT count(*) FROM dce.tables')" -eq 0
+      - id: publish
+        uses: ./dce
+        with:
+          version: ${{ matrix.version }}
+          working_directory: shop
+          source: curated, catalog
+        env:
+          DCE_CONN: ${{ env.TEST_CONN }}
+      - name: Check the published tables
+        env:
+          ARTIFACT: ${{ steps.publish.outputs.artifact }}
+          VERSION: ${{ steps.publish.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "version=$VERSION artifact=$ARTIFACT"
+          test -n "$ARTIFACT"
+          test "$(psql -tAc 'SELECT count(*) FROM dce.tables')" -ge 1
