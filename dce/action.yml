@@ -2,11 +2,24 @@ name: "DCE"
 description: >-
   Install dce, build the DCE context, post the diff to the step summary,
   then publish it to the warehouse, validate it and run the evals.
+  With mode send, send the dbt files to a DCE server and follow the build there.
 branding:
   icon: database
   color: purple
 
 inputs:
+  mode:
+    description: "publish builds here. send sends the dbt files to a DCE server; the token comes from the env DCE_TOKEN."
+    default: "publish"
+  workspace:
+    description: "<org>/<workspace> on the DCE server. Required in send mode."
+    default: ""
+  server:
+    description: "URL of the DCE server (send mode)"
+    default: "https://app.datacontextengine.com"
+  target_dir:
+    description: "dbt target folder with manifest.json, from working_directory (send mode)"
+    default: "target"
   source:
     description: "Comma-separated source names. Empty builds every enabled source."
     default: ""
@@ -48,6 +61,12 @@ outputs:
   diff_file:
     description: "Path of the diff markdown, when dce context diff ran"
     value: ${{ steps.run.outputs.diff_file }}
+  job_id:
+    description: "Id of the build job on the server (send mode)"
+    value: ${{ steps.run.outputs.job_id }}
+  build_url:
+    description: "Link to the build on the server (send mode)"
+    value: ${{ steps.run.outputs.build_url }}
 
 runs:
   using: composite
@@ -63,6 +82,12 @@ runs:
         INPUT_CONN: ${{ inputs.conn }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
         INPUT_BIN: ${{ inputs.bin }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_WORKSPACE: ${{ inputs.workspace }}
+        INPUT_SERVER: ${{ inputs.server }}
+        INPUT_TARGET_DIR: ${{ inputs.target_dir }}
+        INPUT_PUBLISH: ${{ inputs.publish }}
+        INPUT_EVAL_TAGS: ${{ inputs.eval_tags }}
       run: python3 -m dce_actions.dce setup
 
     - name: Install uv
@@ -86,4 +111,8 @@ runs:
         INPUT_PUBLISH: ${{ inputs.publish }}
         INPUT_EVAL_TAGS: ${{ inputs.eval_tags }}
         INPUT_EVAL_API_KEY: ${{ inputs.eval_api_key }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_WORKSPACE: ${{ inputs.workspace }}
+        INPUT_SERVER: ${{ inputs.server }}
+        INPUT_TARGET_DIR: ${{ inputs.target_dir }}
       run: python3 -m dce_actions.dce run
